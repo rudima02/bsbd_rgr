@@ -1,84 +1,189 @@
-SET ROLE app_writer;
-DELETE FROM app.grade WHERE grade_id = 1 AND false;
+\set ON_ERROR_STOP on
+\echo Тесты ЛР2. База bsbd2
 
--- 03_request
 RESET ROLE;
-SET lc_messages = 'C';
-SET ROLE app_writer;
-SELECT current_user AS caller, app.current_segment_id() AS segment,
-       localtime(0) AS requested,
-       app.request_temp_privilege('delete_grade', 1)::time(0) AS expires;
 
--- 04_success
-BEGIN;
-SET LOCAL ROLE app_writer;
-DO $$ BEGIN
- DELETE FROM app.grade WHERE grade_id = 1;
- RAISE NOTICE 'Удалено строк: %', FOUND::int;
- RAISE NOTICE 'Виден ли чужой сегмент: %',
-   EXISTS(SELECT FROM app.grade WHERE segment_id = 2);
-END $$;
-ROLLBACK;
+DO $$
+BEGIN
+    IF current_database() <> 'bsbd2' THEN
+        RAISE EXCEPTION 'Тесты разрешено запускать только в bsbd2';
+    END IF;
+END;
+$$;
 
--- 05_expired
-SET ROLE app_writer;
-DO $$ BEGIN
- RAISE NOTICE 'Сейчас %, срок до %', clock_timestamp()::time(0),
-   current_setting('app.temp_privilege_until')::timestamptz::time(0);
- DELETE FROM app.grade WHERE grade_id = 1;
- RAISE EXCEPTION 'Неожиданный успех, отмена изменений';
-END $$;
-
--- 06_log
+SET ROLE lab2_reader;
+SELECT offering_id, discipline_id, teacher_id, group_id
+FROM app.course_offering
+LIMIT 5;
 RESET ROLE;
-SET ROLE auditor;
-SELECT caller_role AS "Роль запроса", operation AS "Операция JIT",
-       request_time::time(0) AS requested, expires_at::time(0) AS expires,
-       expires_at > clock_timestamp() AS active
-FROM audit.temp_access_log ORDER BY request_time DESC LIMIT 5;
 
--- 07_negative
-RESET ROLE;
-BEGIN;
-SET LOCAL ROLE app_reader;
-DO $$ BEGIN
- PERFORM app.request_temp_privilege('delete_grade',1);
- RAISE EXCEPTION 'Ошибка проверки роли';
+SET ROLE lab2_reader;
+DO $$
+BEGIN
+    PERFORM 1 FROM app.personal_file LIMIT 1;
+    RAISE EXCEPTION 'FAIL: lab2_reader получил доступ к личным делам';
 EXCEPTION WHEN insufficient_privilege THEN
- RAISE NOTICE 'app_reader: отказ (%)', SQLSTATE;
-END $$;
-SET LOCAL ROLE app_writer;
-DO $$ BEGIN
- BEGIN
-  PERFORM app.request_temp_privilege('delete_student',1);
-  RAISE EXCEPTION 'Ошибка проверки операции';
- EXCEPTION WHEN insufficient_privilege THEN
-  RAISE NOTICE 'delete_student: отказ (%)',SQLSTATE;
- END;
- BEGIN
-  PERFORM app.request_temp_privilege('delete_grade',0);
-  RAISE EXCEPTION 'Ошибка проверки срока';
- EXCEPTION WHEN invalid_parameter_value THEN
-  RAISE NOTICE 'Срок 0 минут: отказ (%)',SQLSTATE;
- END;
-END $$;
-SET LOCAL app.temp_privilege_until = '2099-01-01';
-DO $$ BEGIN
- DELETE FROM app.grade WHERE grade_id=1;
- RAISE EXCEPTION 'Ошибка проверки GUC';
-EXCEPTION WHEN insufficient_privilege THEN
- RAISE NOTICE 'Подмена срока: отказ (%)',SQLSTATE;
-END $$;
-ROLLBACK;
-
--- 08_final
+    RAISE NOTICE 'PASS: чтение личных дел запрещено';
+END;
+$$;
 RESET ROLE;
-RESET lc_messages;
-RESET app.jit_id;
-RESET app.temp_privilege_until;
-SELECT count(*) AS grades, bool_or(grade_id=1) AS restored,
- (SELECT count(*) FROM audit.temp_access_log) AS requests,
- (SELECT count(*) FROM audit.temp_access_log
-  WHERE expires_at > clock_timestamp()) AS active,
- (SELECT count(*) FROM audit.row_change_log) AS changes
-FROM app.grade;
+
+SET ROLE lab2_writer;
+DO $$
+BEGIN
+    EXECUTE 'CREATE TABLE app.lab2_forbidden_ddl (id bigint)';
+    RAISE EXCEPTION 'FAIL: создание таблицы разрешено';
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS: DDL запрещён';
+END;
+$$;
+RESET ROLE;
+
+SET ROLE lab2_writer;
+DO $$
+BEGIN
+    INSERT INTO audit.function_calls
+        (function_name, caller_role, input_params, success)
+    VALUES ('manual', 'lab2_writer', '{}'::jsonb, true);
+    RAISE EXCEPTION 'FAIL: прямой INSERT в audit разрешён';
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS: прямой INSERT в audit запрещён';
+END;
+$$;
+RESET ROLE;
+
+SET ROLE lab2_writer;
+DO $$
+BEGIN
+    PERFORM enrollment_id FROM app.enrollment LIMIT 1;
+    RAISE EXCEPTION 'FAIL: прямое чтение enrollment разрешено';
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS: прямое чтение enrollment запрещено';
+END;
+$$;
+RESET ROLE;
+
+SET ROLE lab2_reader;
+DO $$
+BEGIN
+    PERFORM 1 FROM app.enroll_student(NULL::bigint, 1::bigint);
+    RAISE EXCEPTION 'FAIL: lab2_reader смог вызвать enroll_student';
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS: вызов SECURITY DEFINER читателю запрещён';
+END;
+$$;
+RESET ROLE;
+
+SET ROLE lab2_writer;
+SELECT current_user AS acting_role, success, enrollment_id, message
+FROM app.enroll_student(NULL::bigint, 1::bigint);
+RESET ROLE;
+
+SELECT q.enrollment_id AS invalid_grade_enrollment_id,
+       q.assessment_type_id AS percent_type_id
+FROM (SELECT 1) AS seed
+LEFT JOIN LATERAL (
+    SELECT e.enrollment_id, a.assessment_type_id
+    FROM app.enrollment AS e
+    CROSS JOIN ref.assessment_type AS a
+    WHERE a.grading_scale = 'PERCENT'
+    ORDER BY e.enrollment_id, a.assessment_type_id
+    LIMIT 1
+) AS q ON true
+\gset
+\if :{?invalid_grade_enrollment_id}
+SET ROLE lab2_writer;
+SELECT current_user AS acting_role, success, grade_id, message
+FROM app.assign_grade(:invalid_grade_enrollment_id::bigint, :percent_type_id::smallint, 150::numeric, NULL);
+RESET ROLE;
+\else
+\echo SKIP: нет зачисления или процентной шкалы для отрицательного теста оценки
+\endif
+
+SET ROLE lab2_writer;
+SELECT current_user AS acting_role, success, message
+FROM app.update_student_status(1::bigint, 'SUSPENDED'::varchar);
+RESET ROLE;
+
+SELECT q.enrollment_id AS valid_enrollment_id,
+       q.assessment_type_id AS valid_type_id
+FROM (SELECT 1) AS seed
+LEFT JOIN LATERAL (
+    SELECT e.enrollment_id, a.assessment_type_id
+    FROM app.enrollment AS e
+    CROSS JOIN ref.assessment_type AS a
+    WHERE a.grading_scale = 'PERCENT'
+    ORDER BY e.enrollment_id, a.assessment_type_id
+    LIMIT 1
+) AS q ON true
+\gset
+\if :{?valid_enrollment_id}
+BEGIN;
+SET ROLE lab2_writer;
+SELECT current_user AS acting_role, success, grade_id, message
+FROM app.assign_grade(:valid_enrollment_id::bigint, :valid_type_id::smallint, 87::numeric, NULL);
+RESET ROLE;
+ROLLBACK;
+\else
+\echo SKIP: нет зачисления для положительного теста оценки
+\endif
+
+SELECT (
+    SELECT student_id FROM app.student
+    WHERE status = 'ACTIVE'
+    ORDER BY student_id LIMIT 1
+) AS active_student_id
+\gset
+\if :{?active_student_id}
+SET ROLE lab2_writer;
+SELECT current_user AS acting_role, success, message
+FROM app.update_student_status(:active_student_id::bigint, 'ACADEMIC_LEAVE'::varchar);
+SELECT current_user AS acting_role, success, message
+FROM app.update_student_status(:active_student_id::bigint, 'ACTIVE'::varchar);
+RESET ROLE;
+\else
+\echo SKIP: нет активного студента для проверки перехода статуса
+\endif
+
+SELECT q.student_id AS free_student_id, q.offering_id AS free_offering_id
+FROM (SELECT 1) AS seed
+LEFT JOIN LATERAL (
+    SELECT s.student_id, o.offering_id
+    FROM app.student AS s
+    JOIN app.course_offering AS o ON o.group_id = s.group_id
+    WHERE s.status = 'ACTIVE'
+      AND NOT EXISTS (
+          SELECT 1 FROM app.enrollment AS e
+          WHERE e.student_id = s.student_id AND e.offering_id = o.offering_id
+      )
+    ORDER BY s.student_id, o.offering_id
+    LIMIT 1
+) AS q ON true
+\gset
+\if :{?free_student_id}
+BEGIN;
+SET ROLE lab2_writer;
+SELECT current_user AS acting_role, success, enrollment_id, message
+FROM app.enroll_student(:free_student_id::bigint, :free_offering_id::bigint);
+RESET ROLE;
+ROLLBACK;
+\else
+\echo SKIP: нет доступной незачисленной пары студент/занятие
+\endif
+
+SET ROLE lab2_auditor;
+SELECT call_id, call_time, function_name, caller_role, success, message
+FROM audit.function_calls
+ORDER BY call_id DESC
+LIMIT 10;
+RESET ROLE;
+
+SELECT p.proname AS function_name,
+       has_function_privilege('lab2_writer', p.oid, 'EXECUTE') AS writer_execute,
+       has_function_privilege('lab2_reader', p.oid, 'EXECUTE') AS reader_execute,
+       has_function_privilege('lab2_auditor', p.oid, 'EXECUTE') AS auditor_execute
+FROM pg_proc AS p
+JOIN pg_namespace AS n ON n.oid = p.pronamespace
+WHERE n.nspname = 'app'
+  AND p.proname IN ('enroll_student', 'assign_grade', 'update_student_status')
+ORDER BY p.proname;
